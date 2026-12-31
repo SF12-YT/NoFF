@@ -446,122 +446,122 @@ jobs:
           # 4. Separate structural consistency and evidence completeness validation
           val_rc=0
           python3 - <<'PY' || report_gen_rc=1
-import csv, json, os, pathlib, re
+          import csv, json, os, pathlib, re
 
-expected = [
-    "p1Api28Debug", "p1Api28Release",
-    "p1Api31Debug", "p1Api31Release",
-    "p1Api35FgsDebug", "p1Api35FgsRelease",
-    "p1Api36FgsDebug", "p1Api36FgsRelease",
-]
-expected_set = set(expected)
-sha_re = re.compile(r"^[0-9a-f]{64}$")
-valid_lint_outcomes = {"EXECUTED", "UP_TO_DATE", "SKIPPED", "FAILED", "NOT_FOUND", "UNCONFIRMED"}
+          expected = [
+              "p1Api28Debug", "p1Api28Release",
+              "p1Api31Debug", "p1Api31Release",
+              "p1Api35FgsDebug", "p1Api35FgsRelease",
+              "p1Api36FgsDebug", "p1Api36FgsRelease",
+          ]
+          expected_set = set(expected)
+          sha_re = re.compile(r"^[0-9a-f]{64}$")
+          valid_lint_outcomes = {"EXECUTED", "UP_TO_DATE", "SKIPPED", "FAILED", "NOT_FOUND", "UNCONFIRMED"}
 
-with open("evidence/apks/eight-variant-matrix.tsv", newline="", encoding="utf-8") as f:
-    matrix_rows = list(csv.DictReader(f, delimiter="\t"))
+          with open("evidence/apks/eight-variant-matrix.tsv", newline="", encoding="utf-8") as f:
+              matrix_rows = list(csv.DictReader(f, delimiter="\t"))
 
-with open("evidence/manifests/manifest-inventory.tsv", newline="", encoding="utf-8") as f:
-    manifest_rows = list(csv.DictReader(f, delimiter="\t"))
+          with open("evidence/manifests/manifest-inventory.tsv", newline="", encoding="utf-8") as f:
+              manifest_rows = list(csv.DictReader(f, delimiter="\t"))
 
-def check_structure(rows, label):
-    names = [r["variant"] for r in rows]
-    counts = {}
-    for v in names:
-        counts[v] = counts.get(v, 0) + 1
-    missing = sorted(expected_set - set(counts))
-    unexpected = sorted(set(counts) - expected_set)
-    duplicates = sorted(v for v, c in counts.items() if c > 1)
-    ok = len(rows) == 8 and len(counts) == 8 and not missing and not unexpected and not duplicates
-    return {
-        "label": label,
-        "status": "PASS" if ok else "FAIL",
-        "expected_count": 8,
-        "actual_count": len(rows),
-        "unique_count": len(counts),
-        "missing_variants": missing,
-        "duplicate_variants": duplicates,
-        "unexpected_variants": unexpected,
-    }
+          def check_structure(rows, label):
+              names = [r["variant"] for r in rows]
+              counts = {}
+              for v in names:
+                  counts[v] = counts.get(v, 0) + 1
+              missing = sorted(expected_set - set(counts))
+              unexpected = sorted(set(counts) - expected_set)
+              duplicates = sorted(v for v, c in counts.items() if c > 1)
+              ok = len(rows) == 8 and len(counts) == 8 and not missing and not unexpected and not duplicates
+              return {
+                  "label": label,
+                  "status": "PASS" if ok else "FAIL",
+                  "expected_count": 8,
+                  "actual_count": len(rows),
+                  "unique_count": len(counts),
+                  "missing_variants": missing,
+                  "duplicate_variants": duplicates,
+                  "unexpected_variants": unexpected,
+              }
 
-matrix_struct = check_structure(matrix_rows, "eight_variant_matrix")
-manifest_struct = check_structure(manifest_rows, "manifest_inventory")
-structural_status = "PASS" if (matrix_struct["status"] == "PASS" and manifest_struct["status"] == "PASS") else "FAIL"
+          matrix_struct = check_structure(matrix_rows, "eight_variant_matrix")
+          manifest_struct = check_structure(manifest_rows, "manifest_inventory")
+          structural_status = "PASS" if (matrix_struct["status"] == "PASS" and manifest_struct["status"] == "PASS") else "FAIL"
 
-by_var = {}
-for r in matrix_rows:
-    by_var.setdefault(r["variant"], []).append(r)
+          by_var = {}
+          for r in matrix_rows:
+              by_var.setdefault(r["variant"], []).append(r)
 
-per_variant = {}
-completeness_ok = True
+          per_variant = {}
+          completeness_ok = True
 
-for v in expected:
-    reasons = []
-    vrows = by_var.get(v, [])
-    if len(vrows) != 1:
-        reasons.append(f"matrix_row_count={len(vrows)}")
-    else:
-        r = vrows[0]
-        is_debug = v.endswith("Debug")
-        if r["apk_status"] != "PRESENT":
-            reasons.append(f"apk_status={r['apk_status']}")
-        if not sha_re.match(r["sha256"] or ""):
-            reasons.append("sha256_invalid_or_missing")
-        if r["meta_status"] != "COMPLETE":
-            reasons.append(f"meta_status={r['meta_status']}")
-        if (
-            r["manifest_status"] != "PRESENT"
-            or r["unique_manifest_count"] != "1"
-            or r["ambiguous_manifest_count"] != "0"
-        ):
-            reasons.append(
-                f"manifest={r['manifest_status']}(uniq={r['unique_manifest_count']},ambig={r['ambiguous_manifest_count']})"
-            )
-        if r["lint_outcome"] not in valid_lint_outcomes:
-            reasons.append(f"lint_outcome_invalid={r['lint_outcome']}")
-        if r["sig_evidence_recorded"] != "TRUE":
-            reasons.append("sig_evidence_not_recorded")
-        if is_debug:
-            if r["sig_verified"] != "TRUE" or r["sig_status"] != "VERIFIED_DEBUG":
-                reasons.append(f"debug_sig_not_verified({r['sig_status']})")
-        else:
-            # Release APKs fail completeness gate until unsigned-release SDK 36.0.0 policy is validated
-            reasons.append(f"release_sig_unverified({r['sig_status']})")
+          for v in expected:
+              reasons = []
+              vrows = by_var.get(v, [])
+              if len(vrows) != 1:
+                  reasons.append(f"matrix_row_count={len(vrows)}")
+              else:
+                  r = vrows[0]
+                  is_debug = v.endswith("Debug")
+                  if r["apk_status"] != "PRESENT":
+                      reasons.append(f"apk_status={r['apk_status']}")
+                  if not sha_re.match(r["sha256"] or ""):
+                      reasons.append("sha256_invalid_or_missing")
+                  if r["meta_status"] != "COMPLETE":
+                      reasons.append(f"meta_status={r['meta_status']}")
+                  if (
+                      r["manifest_status"] != "PRESENT"
+                      or r["unique_manifest_count"] != "1"
+                      or r["ambiguous_manifest_count"] != "0"
+                  ):
+                      reasons.append(
+                          f"manifest={r['manifest_status']}(uniq={r['unique_manifest_count']},ambig={r['ambiguous_manifest_count']})"
+                      )
+                  if r["lint_outcome"] not in valid_lint_outcomes:
+                      reasons.append(f"lint_outcome_invalid={r['lint_outcome']}")
+                  if r["sig_evidence_recorded"] != "TRUE":
+                      reasons.append("sig_evidence_not_recorded")
+                  if is_debug:
+                      if r["sig_verified"] != "TRUE" or r["sig_status"] != "VERIFIED_DEBUG":
+                          reasons.append(f"debug_sig_not_verified({r['sig_status']})")
+                  else:
+                      # Release APKs fail completeness gate until unsigned-release SDK 36.0.0 policy is validated
+                      reasons.append(f"release_sig_unverified({r['sig_status']})")
 
-    v_status = "PASS" if not reasons else "FAIL"
-    if v_status == "FAIL":
-        completeness_ok = False
-    per_variant[v] = {"status": v_status, "reasons": reasons}
+              v_status = "PASS" if not reasons else "FAIL"
+              if v_status == "FAIL":
+                  completeness_ok = False
+              per_variant[v] = {"status": v_status, "reasons": reasons}
 
-completeness_status = "PASS" if completeness_ok else "FAIL"
-validation_status = "PASS" if (structural_status == "PASS" and completeness_status == "PASS") else "FAIL"
+          completeness_status = "PASS" if completeness_ok else "FAIL"
+          validation_status = "PASS" if (structural_status == "PASS" and completeness_status == "PASS") else "FAIL"
 
-report = {
-    "structural_consistency": {
-        "status": structural_status,
-        "matrix": matrix_struct,
-        "manifest_inventory": manifest_struct,
-    },
-    "evidence_completeness": {
-        "status": completeness_status,
-        "per_variant": per_variant,
-    },
-    "overall_validation_status": validation_status,
-}
-pathlib.Path("evidence/apks/consistency-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          report = {
+              "structural_consistency": {
+                  "status": structural_status,
+                  "matrix": matrix_struct,
+                  "manifest_inventory": manifest_struct,
+              },
+              "evidence_completeness": {
+                  "status": completeness_status,
+                  "per_variant": per_variant,
+              },
+              "overall_validation_status": validation_status,
+          }
+          pathlib.Path("evidence/apks/consistency-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-if summary_path:
-    with open(summary_path, "a", encoding="utf-8") as sf:
-        sf.write("\n### Priority 1 Scaffold Validation Summary\n")
-        sf.write(f"- Structural consistency: **{structural_status}**\n")
-        sf.write(f"- Evidence completeness: **{completeness_status}**\n")
-        sf.write(f"- Validation gate: **{validation_status}**\n")
-        for v in expected:
-            info = per_variant[v]
-            detail = ", ".join(info["reasons"]) if info["reasons"] else "all checks passed"
-            sf.write(f"  - `{v}`: **{info['status']}** ({detail})\n")
-PY
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n### Priority 1 Scaffold Validation Summary\n")
+                  sf.write(f"- Structural consistency: **{structural_status}**\n")
+                  sf.write(f"- Evidence completeness: **{completeness_status}**\n")
+                  sf.write(f"- Validation gate: **{validation_status}**\n")
+                  for v in expected:
+                      info = per_variant[v]
+                      detail = ", ".join(info["reasons"]) if info["reasons"] else "all checks passed"
+                      sf.write(f"  - `{v}`: **{info['status']}** ({detail})\n")
+          PY
 
           if [ "$report_gen_rc" -eq 0 ] && [ -f evidence/apks/consistency-report.json ]; then
             val_status="$(python3 -c 'import json; print(json.load(open("evidence/apks/consistency-report.json", encoding="utf-8"))["overall_validation_status"])' 2>/dev/null || echo "FAIL")"
@@ -634,28 +634,28 @@ PY
 
           if [ -f evidence/apks/consistency-report.json ]; then
             parsed_summary="$(python3 - <<'PY' 2>/dev/null || true
-import json
-with open("evidence/apks/consistency-report.json", encoding="utf-8") as f:
-    rep = json.load(f)
+          import json
+          with open("evidence/apks/consistency-report.json", encoding="utf-8") as f:
+              rep = json.load(f)
 
-struct_st = rep.get("structural_consistency", {}).get("status", "UNKNOWN")
-comp_st = rep.get("evidence_completeness", {}).get("status", "UNKNOWN")
-overall_st = rep.get("overall_validation_status", "UNKNOWN")
-per_var = rep.get("evidence_completeness", {}).get("per_variant", {})
+          struct_st = rep.get("structural_consistency", {}).get("status", "UNKNOWN")
+          comp_st = rep.get("evidence_completeness", {}).get("status", "UNKNOWN")
+          overall_st = rep.get("overall_validation_status", "UNKNOWN")
+          per_var = rep.get("evidence_completeness", {}).get("per_variant", {})
 
-non_rel_sig = []
-for var in sorted(per_var):
-    reasons = per_var[var].get("reasons", [])
-    other = [
-        r for r in reasons
-        if not (var.endswith("Release") and r.startswith("release_sig_unverified("))
-    ]
-    if other:
-        non_rel_sig.append(f"{var}: {', '.join(other)}")
+          non_rel_sig = []
+          for var in sorted(per_var):
+              reasons = per_var[var].get("reasons", [])
+              other = [
+                  r for r in reasons
+                  if not (var.endswith("Release") and r.startswith("release_sig_unverified("))
+              ]
+              if other:
+                  non_rel_sig.append(f"{var}: {', '.join(other)}")
 
-other_text = "; ".join(non_rel_sig) if non_rel_sig else "none"
-print(f"{overall_st}\t{struct_st}\t{comp_st}\t{other_text}")
-PY
+          other_text = "; ".join(non_rel_sig) if non_rel_sig else "none"
+          print(f"{overall_st}\t{struct_st}\t{comp_st}\t{other_text}")
+          PY
 )"
             if [ -n "$parsed_summary" ]; then
               IFS=$'\t' read -r val_overall struct_status comp_status non_release_sig_failures <<< "$parsed_summary"
