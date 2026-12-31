@@ -1,0 +1,2 @@
+Scaffold placeholder only.
+No Kotlin source or diagnostic behaviour is authorised or included.
