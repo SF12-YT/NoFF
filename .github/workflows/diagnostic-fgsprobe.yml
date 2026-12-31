@@ -1,0 +1,68 @@
+name: Diagnostic FGS Probe - scaffold build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noff-diagnostic-fgsprobe-scaffold
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build diagnostic scaffold
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licences
+        shell: bash
+        run: yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Install Android SDK 36
+        shell: bash
+        run: |
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.1.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.1.0'
+
+      - name: Verify toolchain
+        run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed
+
+      - name: Build all scaffold variants
+        run: gradle --no-daemon --stacktrace assemble
+
+      - name: Upload APKs and build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic-fgsprobe-scaffold-build
+          path: |
+            app/build/outputs/apk/**/*.apk
+            app/build/reports/**
+            app/build/test-results/**
+          if-no-files-found: warn
+          retention-days: 14
