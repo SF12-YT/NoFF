@@ -224,8 +224,11 @@ jobs:
             lint_task_map["$var"]="$discovered"
             log_path="evidence/lint/${var}.log"
 
-            gradle --no-daemon --stacktrace --console=plain "$discovered" > "$log_path" 2>&1
-            lrc=$?
+            if gradle --no-daemon --stacktrace --console=plain "$discovered" > "$log_path" 2>&1; then
+              lrc=0
+            else
+              lrc=$?
+            fi
             lint_rc_map["$var"]="$lrc"
 
             if [ "$lrc" -ne 0 ]; then
@@ -370,8 +373,11 @@ jobs:
             tgt_a="-"
 
             if [ -n "$AAPT2" ] && [ -x "$AAPT2" ]; then
-              "$AAPT2" dump badging "$apk_path" > "$out_dir/aapt2-badging.txt" 2>&1
-              arc=$?
+              if "$AAPT2" dump badging "$apk_path" > "$out_dir/aapt2-badging.txt" 2>&1; then
+                arc=0
+              else
+                arc=$?
+              fi
               if [ "$arc" -eq 0 ]; then
                 pkg_a="$(sed -n "s/.*package: name='\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
                 ver_code="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
@@ -412,8 +418,11 @@ jobs:
             sig_diag="apksigner_missing"
 
             if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-              "$APKSIGNER" verify --print-certs --verbose "$apk_path" > "$out_dir/apksigner.txt" 2>&1
-              src=$?
+              if "$APKSIGNER" verify --print-certs --verbose "$apk_path" > "$out_dir/apksigner.txt" 2>&1; then
+                src=0
+              else
+                src=$?
+              fi
               sig_rc="$src"
               sig_diag="$(tr '\n' ' ' < "$out_dir/apksigner.txt" | tr '\t ' ' ' | sed 's/  */ /g' | cut -c1-200)"
               [ -n "$sig_diag" ] || sig_diag="empty_output"
@@ -666,17 +675,17 @@ jobs:
             {
               echo ""
               echo "### Failure Classification (Evidence-Discovery Mode)"
-              echo "- Post-build status written: `${status_file_present}`"
-              echo "- Build (`assemble`): `${assemble_rc}`"
-              echo "- Overall evidence-completeness validation: `${val_overall}` (structural=`${struct_status}`, completeness=`${comp_status}`, `validation_rc=${val_rc}`)"
-              echo "- Release-signature policy status: `${release_sig_policy_note}`"
-              echo "- Other per-variant validation failures (excluding release-sig gate): `${non_release_sig_failures}`"
-              echo "- APK collection failures: `${apk_fail}`"
-              echo "- Metadata extraction failures: `${meta_fail}`"
-              echo "- Manifest collection/ambiguity failures: `${manifest_fail}` (unmatched=`${unmatched_mf}`, ambiguous=`${ambig_mf}`)"
-              echo "- Lint failures/unconfirmed: `${lint_fail}`"
-              echo "- Report generation rc: `${report_rc}`"
-              echo "- Exit-precedence disclosure: Under the expected eight-variant matrix, the deliberately closed release-signature gate guarantees `validation_rc=1`. If the consistency report is unavailable or incomplete, inspect the recorded evidence and report-generation status to establish the actual cause. Consequently, exit code `2` (validation) takes precedence over subsequent lint (`3`) and evidence-collection (`4`) exit codes whenever `assemble_rc == 0`."
+              echo "- Post-build status written: ${status_file_present}"
+              echo "- Build (assemble): ${assemble_rc}"
+              echo "- Overall evidence-completeness validation: ${val_overall} (structural=${struct_status}, completeness=${comp_status}, validation_rc=${val_rc})"
+              echo "- Release-signature policy status: ${release_sig_policy_note}"
+              echo "- Other per-variant validation failures (excluding release-sig gate): ${non_release_sig_failures}"
+              echo "- APK collection failures: ${apk_fail}"
+              echo "- Metadata extraction failures: ${meta_fail}"
+              echo "- Manifest collection/ambiguity failures: ${manifest_fail} (unmatched=${unmatched_mf}, ambiguous=${ambig_mf})"
+              echo "- Lint failures/unconfirmed: ${lint_fail}"
+              echo "- Report generation rc: ${report_rc}"
+              echo "- Exit-precedence disclosure: Under the expected eight-variant matrix, the deliberately closed release-signature gate guarantees validation_rc=1. If the consistency report is unavailable or incomplete, inspect the recorded evidence and report-generation status to establish the actual cause. Consequently, exit code 2 (validation) takes precedence over subsequent lint (3) and evidence-collection (4) exit codes whenever assemble_rc == 0."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
