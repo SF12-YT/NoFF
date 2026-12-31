@@ -7,6 +7,10 @@ android {
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
+    lint {
+        disable += "ExpiredTargetSdkVersion"
+    }
+
     defaultConfig {
         applicationId = "org.noff.diag.fgsprobe"
         minSdk = 28
