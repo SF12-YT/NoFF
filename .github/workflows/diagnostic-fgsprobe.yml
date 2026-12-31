@@ -259,7 +259,7 @@ jobs:
 
           # 3. Manifest inventory & 8-variant matrix
           : > evidence/manifests/manifest-inventory.tsv
-          printf "variant\tmanifest_status\tunique_count\tambiguous_count\tmanifest_path\tambiguous_paths\tpackage_id\tmin_sdk\ttarget_sdk\n" \
+          printf "variant\tmanifest_status\tunique_count\tambiguous_count\tmanifest_path\tselected_stage\tambiguous_paths\tpackage_id\tmin_sdk\ttarget_sdk\n" \
             >> evidence/manifests/manifest-inventory.tsv
 
           : > evidence/apks/eight-variant-matrix.tsv
@@ -291,13 +291,14 @@ jobs:
             fi
 
             manifest_path="-"
+            stage_source="-"
             ambig_summary="-"
             pkg_m="-"
             min_m="-"
             tgt_m="-"
 
             if [ "$ambig_count" -gt 0 ]; then
-              ambig_summary="${raw_ambig//|/;}"
+              ambig_summary="\${raw_ambig//|/;}"
               manifest_fail_count=$((manifest_fail_count + 1))
               if [ "$uniq_count" -eq 0 ]; then
                 manifest_status="AMBIGUOUS_ONLY"
@@ -307,29 +308,70 @@ jobs:
             elif [ "$uniq_count" -eq 0 ]; then
               manifest_status="MISSING_UNVERIFIED_LAYOUT"
               manifest_fail_count=$((manifest_fail_count + 1))
-            elif [ "$uniq_count" -gt 1 ]; then
-              manifest_status="DUPLICATE_UNIQUE_MATCH"
-              manifest_fail_count=$((manifest_fail_count + 1))
             else
-              manifest_status="PRESENT"
-              manifest_path="${uniq_arr[0]}"
-              src_mf="app/build/${manifest_path}"
-              mkdir -p "evidence/manifests/associated/${var}"
-              if [ -f "$src_mf" ] && cp -f "$src_mf" "evidence/manifests/associated/${var}/AndroidManifest.xml" 2>/dev/null; then
-                pkg_m="$(grep -oE 'package="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/package="//;s/"$//' || true)"
-                min_m="$(grep -oE 'android:minSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
-                tgt_m="$(grep -oE 'android:targetSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
-                [ -n "$pkg_m" ] || pkg_m="MISSING"
-                [ -n "$min_m" ] || min_m="MISSING"
-                [ -n "$tgt_m" ] || tgt_m="MISSING"
-              else
-                manifest_status="COPY_FAILED"
+              stage_selected=""
+              same_stage_dup="FALSE"
+              unclassified_candidates=()
+
+              # Select one representative stage; preserve every discovered candidate.
+              for cand_rel in "\${uniq_arr[@]}"; do
+                case "$cand_rel" in
+                  *"/merged_manifests/"*|*"/merged_manifest/"*|*"/packaged_manifests/"*) ;;
+                  *) unclassified_candidates+=("$cand_rel") ;;
+                esac
+              done
+
+              if [ "\${#unclassified_candidates[@]}" -gt 0 ]; then
+                manifest_status="UNCLASSIFIED_STAGE_MATCH"
                 manifest_fail_count=$((manifest_fail_count + 1))
+                printf "%s\n" "\${unclassified_candidates[@]}" > "evidence/manifests/\${var}-unclassified-stage-candidates.txt"
+              else
+                for stage_tok in "merged_manifests" "merged_manifest" "packaged_manifests"; do
+                  stage_matches=()
+                  for cand_rel in "\${uniq_arr[@]}"; do
+                    case "$cand_rel" in
+                      *"/\${stage_tok}/"*) stage_matches+=("$cand_rel") ;;
+                    esac
+                  done
+                  if [ "\${#stage_matches[@]}" -gt 1 ]; then
+                    same_stage_dup="TRUE"
+                    manifest_status="DUPLICATE_SAME_STAGE_MATCH"
+                    manifest_fail_count=$((manifest_fail_count + 1))
+                    printf "%s\n" "\${stage_matches[@]}" > "evidence/manifests/\${var}-\${stage_tok}-duplicates.txt"
+                    break
+                  elif [ "\${#stage_matches[@]}" -eq 1 ] && [ -z "$stage_selected" ]; then
+                    stage_selected="\${stage_matches[0]}"
+                    stage_source="$stage_tok"
+                  fi
+                done
+
+                if [ "$same_stage_dup" = "FALSE" ]; then
+                  if [ -n "$stage_selected" ]; then
+                    manifest_status="PRESENT"
+                    manifest_path="$stage_selected"
+                    src_mf="app/build/\${manifest_path}"
+                    mkdir -p "evidence/manifests/associated/\${var}"
+                    if [ -f "$src_mf" ] && cp -f "$src_mf" "evidence/manifests/associated/\${var}/AndroidManifest.xml" 2>/dev/null; then
+                      pkg_m="$(grep -oE 'package="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/package="//;s/"$//' || true)"
+                      min_m="$(grep -oE 'android:minSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
+                      tgt_m="$(grep -oE 'android:targetSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
+                      [ -n "$pkg_m" ] || pkg_m="MISSING"
+                      [ -n "$min_m" ] || min_m="MISSING"
+                      [ -n "$tgt_m" ] || tgt_m="MISSING"
+                    else
+                      manifest_status="COPY_FAILED"
+                      manifest_fail_count=$((manifest_fail_count + 1))
+                    fi
+                  else
+                    manifest_status="UNCLASSIFIED_STAGE_MATCH"
+                    manifest_fail_count=$((manifest_fail_count + 1))
+                  fi
+                fi
               fi
             fi
 
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-              "$var" "$manifest_status" "$uniq_count" "$ambig_count" "$manifest_path" "$ambig_summary" "$pkg_m" "$min_m" "$tgt_m" \
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+              "$var" "$manifest_status" "$uniq_count" "$ambig_count" "$manifest_path" "$stage_source" "$ambig_summary" "$pkg_m" "$min_m" "$tgt_m" \
               >> evidence/manifests/manifest-inventory.tsv
 
             apk_path=""
@@ -382,7 +424,10 @@ jobs:
                 pkg_a="$(sed -n "s/.*package: name='\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
                 ver_code="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
                 ver_name="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
-                min_a="$(sed -n "s/.*sdkVersion:'\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                min_a="$(sed -n "s/.*minSdkVersion:'\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                if [ -z "$min_a" ]; then
+                  min_a="$(sed -n "s/.*sdkVersion:'\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                fi
                 tgt_a="$(sed -n "s/.*targetSdkVersion:'\([^']*\)'.*/\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
 
                 missing_arr=()
@@ -518,13 +563,19 @@ jobs:
                       reasons.append("sha256_invalid_or_missing")
                   if r["meta_status"] != "COMPLETE":
                       reasons.append(f"meta_status={r['meta_status']}")
+                  try:
+                      unique_manifest_count = int(r["unique_manifest_count"] or "0")
+                      ambiguous_manifest_count = int(r["ambiguous_manifest_count"] or "0")
+                  except (TypeError, ValueError):
+                      unique_manifest_count = 0
+                      ambiguous_manifest_count = -1
                   if (
                       r["manifest_status"] != "PRESENT"
-                      or r["unique_manifest_count"] != "1"
-                      or r["ambiguous_manifest_count"] != "0"
+                      or unique_manifest_count < 1
+                      or ambiguous_manifest_count != 0
                   ):
                       reasons.append(
-                          f"manifest={r['manifest_status']}(uniq={r['unique_manifest_count']},ambig={r['ambiguous_manifest_count']})"
+                          f"manifest={r['manifest_status']}(uniq={unique_manifest_count},ambig={ambiguous_manifest_count})"
                       )
                   if r["lint_outcome"] not in valid_lint_outcomes:
                       reasons.append(f"lint_outcome_invalid={r['lint_outcome']}")
