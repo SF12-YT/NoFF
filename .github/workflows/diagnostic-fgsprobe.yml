@@ -38,9 +38,9 @@ jobs:
       - name: Install Android SDK 36
         shell: bash
         run: |
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-36" \
+          sdkmanager \\
+            "platform-tools" \\
+            "platforms;android-36" \\
             "build-tools;36.0.0"
 
       - name: Set up Gradle 9.1.0
@@ -48,16 +48,540 @@ jobs:
         with:
           gradle-version: '9.1.0'
 
-      - name: Verify toolchain
+      - name: Record provenance and toolchain
+        shell: bash
         run: |
-          java -version
-          gradle --version
-          sdkmanager --list_installed
+          set -u
+          mkdir -p evidence/provenance evidence/deps evidence/manifests evidence/lint evidence/apks
+          {
+            echo "commit_sha=$(git rev-parse HEAD)"
+            echo "utc_timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "github_run_id=${GITHUB_RUN_ID:-}"
+            echo "github_run_attempt=${GITHUB_RUN_ATTEMPT:-}"
+            echo "dirty_tree=$(git status --porcelain | wc -l)"
+          } > evidence/provenance/build-meta.txt
+          git status --porcelain > evidence/provenance/git-status.txt || true
+          java -version > evidence/provenance/java-version.txt 2>&1 || true
+          gradle --version > evidence/provenance/gradle-version.txt 2>&1 || true
+          sdkmanager --list_installed > evidence/provenance/sdk-installed.txt 2>&1 || true
+
+      - name: Capture Gradle tasks and dependency reports
+        shell: bash
+        run: |
+          set -u
+          gradle --no-daemon --stacktrace :app:tasks --all > evidence/deps/app-tasks.txt 2>&1 || true
+          gradle --no-daemon --stacktrace :app:dependencies > evidence/deps/app-dependencies.txt 2>&1 || true
+          gradle --no-daemon --stacktrace buildEnvironment > evidence/deps/root-build-environment.txt 2>&1 || true
+          gradle --no-daemon --stacktrace :app:buildEnvironment > evidence/deps/app-build-environment.txt 2>&1 || true
 
       - name: Build all scaffold variants
-        run: gradle --no-daemon --stacktrace assemble
+        shell: bash
+        run: |
+          set -u
+          set +e
+          gradle --no-daemon --stacktrace assemble 2>&1 | tee evidence/provenance/assemble.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "assemble_exit_code=${rc}" > evidence/provenance/assemble-status.txt
+          exit "${rc}"
 
-      - name: Upload APKs and build reports
+      - name: Execute variant lint tasks and collect manifests, metadata, and APK evidence
+        if: always()
+        shell: bash
+        run: |
+          # Intentionally omit set -e so partial evidence and post-build-status.txt are always written
+          set -u
+          mkdir -p evidence/provenance evidence/deps evidence/manifests/candidates evidence/manifests/associated evidence/lint/reports evidence/apks
+
+          apk_fail_count=0
+          meta_fail_count=0
+          manifest_fail_count=0
+          lint_fail_count=0
+          report_gen_rc=0
+          unmatched_manifest_count=0
+          ambiguous_manifest_count=0
+
+          AAPT2="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0/aapt2"
+          APKSIGNER="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0/apksigner"
+
+          variants=(
+            "p1Api28:p1Api28Debug:debug"
+            "p1Api28:p1Api28Release:release"
+            "p1Api31:p1Api31Debug:debug"
+            "p1Api31:p1Api31Release:release"
+            "p1Api35Fgs:p1Api35FgsDebug:debug"
+            "p1Api35Fgs:p1Api35FgsRelease:release"
+            "p1Api36Fgs:p1Api36FgsDebug:debug"
+            "p1Api36Fgs:p1Api36FgsRelease:release"
+          )
+
+          # 1. Discover ALL AndroidManifest.xml candidates and preserve full relative paths
+          mapfile -t all_manifests < <(
+            find app/build -type f -name "AndroidManifest.xml" 2>/dev/null | sort
+          )
+          : > evidence/manifests/discovered-manifests.tsv
+          printf "candidate_id\\toriginal_rel_path\\tmatched_variants\\tassociation\\tstaged_path\\n" \\
+            >> evidence/manifests/discovered-manifests.tsv
+
+          declare -A manifest_unique_by_var=()
+          declare -A manifest_ambig_by_var=()
+
+          cand_idx=0
+          for mf in "${all_manifests[@]}"; do
+            cand_idx=$((cand_idx + 1))
+            cand_id="cand_$(printf '%04d' "$cand_idx")"
+            rel_path="${mf#app/build/}"
+            staged_dir="evidence/manifests/candidates/${cand_id}"
+            staged_path="${staged_dir}/AndroidManifest.xml"
+            mkdir -p "$staged_dir"
+            printf "%s\\n" "$rel_path" > "${staged_dir}/original-path.txt"
+            if ! cp -f "$mf" "$staged_path" 2>/dev/null; then
+              manifest_fail_count=$((manifest_fail_count + 1))
+              staged_path="COPY_FAILED"
+            fi
+
+            hits=()
+            for entry in "${variants[@]}"; do
+              IFS=':' read -r flavor var btype <<< "$entry"
+              if [[ "$mf" == *"/${var}/"* ]] || ([[ "$mf" == *"/${flavor}/"* ]] && [[ "$mf" == *"/${btype}/"* ]]); then
+                hits+=("$var")
+              fi
+            done
+
+            if [ "${#hits[@]}" -eq 0 ]; then
+              unmatched_manifest_count=$((unmatched_manifest_count + 1))
+              printf "%s\\t%s\\tNONE\\tUNMATCHED\\t%s\\n" "$cand_id" "$rel_path" "$staged_path" \\
+                >> evidence/manifests/discovered-manifests.tsv
+            elif [ "${#hits[@]}" -gt 1 ]; then
+              ambiguous_manifest_count=$((ambiguous_manifest_count + 1))
+              joined_hits="$(IFS=,; echo "${hits[*]}")"
+              printf "%s\\t%s\\t%s\\tAMBIGUOUS_MULTI_VARIANT\\t%s\\n" "$cand_id" "$rel_path" "$joined_hits" "$staged_path" \\
+                >> evidence/manifests/discovered-manifests.tsv
+              for hv in "${hits[@]}"; do
+                cur="${manifest_ambig_by_var[$hv]:-}"
+                if [ -z "$cur" ]; then
+                  manifest_ambig_by_var["$hv"]="$rel_path"
+                else
+                  manifest_ambig_by_var["$hv"]="${cur}|${rel_path}"
+                fi
+              done
+            else
+              hv="${hits[0]}"
+              printf "%s\\t%s\\t%s\\tUNIQUE_ASSOCIATED\\t%s\\n" "$cand_id" "$rel_path" "$hv" "$staged_path" \\
+                >> evidence/manifests/discovered-manifests.tsv
+              cur="${manifest_unique_by_var[$hv]:-}"
+              if [ -z "$cur" ]; then
+                manifest_unique_by_var["$hv"]="$rel_path"
+              else
+                manifest_unique_by_var["$hv"]="${cur}|${rel_path}"
+              fi
+            fi
+          done
+
+          # 2. Lint task discovery & outcome classification (no silent UP_TO_DATE fallback)
+          : > evidence/lint/lint-summary.tsv
+          printf "variant\\tlint_kind\\tlint_task\\tlint_outcome\\tlint_rc\\n" >> evidence/lint/lint-summary.tsv
+          declare -A lint_task_map=()
+          declare -A lint_outcome_map=()
+          declare -A lint_rc_map=()
+
+          for entry in "${variants[@]}"; do
+            IFS=':' read -r flavor var btype <<< "$entry"
+            var_cap="$(echo "${var:0:1}" | tr '[:lower:]' '[:upper:]')${var:1}"
+
+            if [ "$btype" = "release" ]; then
+              lint_kind="lintVital"
+              target_suffix="lintVital${var_cap}"
+            else
+              lint_kind="lint"
+              target_suffix="lint${var_cap}"
+            fi
+
+            discovered=""
+            if [ -f evidence/deps/app-tasks.txt ]; then
+              discovered="$(
+                awk -v t="$target_suffix" '
+                  {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+                    tok = $1
+                    sub(/^(:app:)+/, "", tok)
+                    sub(/[[:space:]].*$/, "", tok)
+                    if (tok == t) { print ":app:" t; exit }
+                  }
+                ' evidence/deps/app-tasks.txt 2>/dev/null || true
+              )"
+            fi
+
+            if [ -z "$discovered" ]; then
+              lint_task_map["$var"]="NONE"
+              lint_outcome_map["$var"]="NOT_FOUND"
+              lint_rc_map["$var"]="NA"
+              lint_fail_count=$((lint_fail_count + 1))
+              printf "%s\\t%s\\tNONE\\tNOT_FOUND\\tNA\\n" "$var" "$lint_kind" >> evidence/lint/lint-summary.tsv
+              continue
+            fi
+
+            lint_task_map["$var"]="$discovered"
+            log_path="evidence/lint/${var}.log"
+
+            gradle --no-daemon --stacktrace --console=plain "$discovered" > "$log_path" 2>&1
+            lrc=$?
+            lint_rc_map["$var"]="$lrc"
+
+            if [ "$lrc" -ne 0 ]; then
+              outcome="FAILED"
+              lint_fail_count=$((lint_fail_count + 1))
+            elif grep -qE "^> Task ${discovered} SKIPPED\\b" "$log_path" 2>/dev/null; then
+              outcome="SKIPPED"
+            elif grep -qE "^> Task ${discovered} UP-TO-DATE\\b" "$log_path" 2>/dev/null; then
+              outcome="UP_TO_DATE"
+            elif grep -qE "^> Task ${discovered}\\b" "$log_path" 2>/dev/null; then
+              outcome="EXECUTED"
+            else
+              outcome="UNCONFIRMED"
+              lint_fail_count=$((lint_fail_count + 1))
+            fi
+
+            lint_outcome_map["$var"]="$outcome"
+            printf "%s\\t%s\\t%s\\t%s\\t%s\\n" "$var" "$lint_kind" "$discovered" "$outcome" "$lrc" >> evidence/lint/lint-summary.tsv
+          done
+
+          find app/build -type f \\( -path '*lint*' -o -name '*lint*' \\) 2>/dev/null | sort > evidence/lint/discovered-paths.txt || true
+          while IFS= read -r lr; do
+            [ -n "$lr" ] || continue
+            rel="${lr#app/build/}"
+            mkdir -p "evidence/lint/reports/$(dirname "$rel")" 2>/dev/null || true
+            cp -f "$lr" "evidence/lint/reports/$rel" 2>/dev/null || lint_fail_count=$((lint_fail_count + 1))
+          done < evidence/lint/discovered-paths.txt
+
+          # 3. Manifest inventory & 8-variant matrix
+          : > evidence/manifests/manifest-inventory.tsv
+          printf "variant\\tmanifest_status\\tunique_count\\tambiguous_count\\tmanifest_path\\tambiguous_paths\\tpackage_id\\tmin_sdk\\ttarget_sdk\\n" \\
+            >> evidence/manifests/manifest-inventory.tsv
+
+          : > evidence/apks/eight-variant-matrix.tsv
+          printf "variant\\tapk_status\\tapk_path\\tsha256\\tmeta_status\\tmissing_fields\\tpackage_id\\tversion_code\\tversion_name\\tmin_sdk\\ttarget_sdk\\tmanifest_status\\tunique_manifest_count\\tambiguous_manifest_count\\tmanifest_path\\tlint_task\\tlint_outcome\\tlint_rc\\tsig_evidence_recorded\\tsig_status\\tsig_verified\\tsig_rc\\tsig_diag\\n" \\
+            >> evidence/apks/eight-variant-matrix.tsv
+
+          for entry in "${variants[@]}"; do
+            IFS=':' read -r flavor var btype <<< "$entry"
+            out_dir="evidence/apks/${var}"
+            mkdir -p "$out_dir"
+
+            raw_uniq="${manifest_unique_by_var[$var]:-}"
+            raw_ambig="${manifest_ambig_by_var[$var]:-}"
+
+            uniq_count=0
+            ambig_count=0
+            if [ -n "$raw_uniq" ]; then
+              IFS='|' read -ra uniq_arr <<< "$raw_uniq"
+              uniq_count="${#uniq_arr[@]}"
+            else
+              uniq_arr=()
+            fi
+            if [ -n "$raw_ambig" ]; then
+              IFS='|' read -ra ambig_arr <<< "$raw_ambig"
+              ambig_count="${#ambig_arr[@]}"
+              printf "%s\\n" "${ambig_arr[@]}" > "evidence/manifests/${var}-ambiguous-candidates.txt"
+            else
+              ambig_arr=()
+            fi
+
+            manifest_path="-"
+            ambig_summary="-"
+            pkg_m="-"
+            min_m="-"
+            tgt_m="-"
+
+            if [ "$ambig_count" -gt 0 ]; then
+              ambig_summary="${raw_ambig//|/;}"
+              manifest_fail_count=$((manifest_fail_count + 1))
+              if [ "$uniq_count" -eq 0 ]; then
+                manifest_status="AMBIGUOUS_ONLY"
+              else
+                manifest_status="AMBIGUOUS_WITH_CANDIDATE"
+              fi
+            elif [ "$uniq_count" -eq 0 ]; then
+              manifest_status="MISSING_UNVERIFIED_LAYOUT"
+              manifest_fail_count=$((manifest_fail_count + 1))
+            elif [ "$uniq_count" -gt 1 ]; then
+              manifest_status="DUPLICATE_UNIQUE_MATCH"
+              manifest_fail_count=$((manifest_fail_count + 1))
+            else
+              manifest_status="PRESENT"
+              manifest_path="${uniq_arr[0]}"
+              src_mf="app/build/${manifest_path}"
+              mkdir -p "evidence/manifests/associated/${var}"
+              if [ -f "$src_mf" ] && cp -f "$src_mf" "evidence/manifests/associated/${var}/AndroidManifest.xml" 2>/dev/null; then
+                pkg_m="$(grep -oE 'package="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/package="//;s/"$//' || true)"
+                min_m="$(grep -oE 'android:minSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
+                tgt_m="$(grep -oE 'android:targetSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
+                [ -n "$pkg_m" ] || pkg_m="MISSING"
+                [ -n "$min_m" ] || min_m="MISSING"
+                [ -n "$tgt_m" ] || tgt_m="MISSING"
+              else
+                manifest_status="COPY_FAILED"
+                manifest_fail_count=$((manifest_fail_count + 1))
+              fi
+            fi
+
+            printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" \\
+              "$var" "$manifest_status" "$uniq_count" "$ambig_count" "$manifest_path" "$ambig_summary" "$pkg_m" "$min_m" "$tgt_m" \\
+              >> evidence/manifests/manifest-inventory.tsv
+
+            apk_path=""
+            for cand in \\
+              "app/build/outputs/apk/${flavor}/${btype}/app-${flavor}-${btype}.apk" \\
+              "app/build/outputs/apk/${flavor}/${btype}/app-${flavor}-${btype}-unsigned.apk"
+            do
+              if [ -f "$cand" ]; then
+                apk_path="$cand"
+                break
+              fi
+            done
+
+            lt="${lint_task_map[$var]}"
+            lo="${lint_outcome_map[$var]}"
+            lr="${lint_rc_map[$var]}"
+
+            if [ -z "$apk_path" ]; then
+              apk_fail_count=$((apk_fail_count + 1))
+              meta_fail_count=$((meta_fail_count + 1))
+              printf "%s\\tMISSING\\t-\\t-\\tFAILED\\tall_fields\\t-\\t-\\t-\\t-\\t-\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\tFALSE\\tNOT_APPLICABLE\\tFALSE\\tNA\\tapk_missing\\n" \\
+                "$var" "$manifest_status" "$uniq_count" "$ambig_count" "$manifest_path" "$lt" "$lo" "$lr" \\
+                >> evidence/apks/eight-variant-matrix.tsv
+              continue
+            fi
+
+            sha="$(sha256sum "$apk_path" 2>/dev/null | awk '{print $1}' || true)"
+            if [ -n "$sha" ]; then
+              printf "%s  %s\\n" "$sha" "$(basename "$apk_path")" > "$out_dir/sha256.txt"
+            else
+              sha="MISSING"
+              apk_fail_count=$((apk_fail_count + 1))
+            fi
+
+            meta_status="FAILED"
+            missing_fields="package_id,version_code,version_name,min_sdk,target_sdk"
+            pkg_a="-"
+            ver_code="-"
+            ver_name="-"
+            min_a="-"
+            tgt_a="-"
+
+            if [ -n "$AAPT2" ] && [ -x "$AAPT2" ]; then
+              "$AAPT2" dump badging "$apk_path" > "$out_dir/aapt2-badging.txt" 2>&1
+              arc=$?
+              if [ "$arc" -eq 0 ]; then
+                pkg_a="$(sed -n "s/.*package: name='\\([^']*\\)'.*/\\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                ver_code="$(sed -n "s/.*versionCode='\\([^']*\\)'.*/\\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                ver_name="$(sed -n "s/.*versionName='\\([^']*\\)'.*/\\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                min_a="$(sed -n "s/.*sdkVersion:'\\([^']*\\)'.*/\\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+                tgt_a="$(sed -n "s/.*targetSdkVersion:'\\([^']*\\)'.*/\\1/p" "$out_dir/aapt2-badging.txt" | head -n 1)"
+
+                missing_arr=()
+                [ -n "$pkg_a" ] || missing_arr+=("package_id")
+                [ -n "$ver_code" ] || missing_arr+=("version_code")
+                [ -n "$ver_name" ] || missing_arr+=("version_name")
+                [ -n "$min_a" ] || missing_arr+=("min_sdk")
+                [ -n "$tgt_a" ] || missing_arr+=("target_sdk")
+
+                if [ "${#missing_arr[@]}" -eq 0 ]; then
+                  meta_status="COMPLETE"
+                  missing_fields="NONE"
+                else
+                  meta_status="INCOMPLETE"
+                  missing_fields="$(IFS=,; echo "${missing_arr[*]}")"
+                  meta_fail_count=$((meta_fail_count + 1))
+                fi
+              else
+                meta_status="FAILED"
+                missing_fields="aapt2_exit_${arc}"
+                meta_fail_count=$((meta_fail_count + 1))
+              fi
+            else
+              meta_status="FAILED"
+              missing_fields="aapt2_missing"
+              meta_fail_count=$((meta_fail_count + 1))
+            fi
+
+            sig_evidence_recorded="FALSE"
+            sig_status="VERIFY_ERROR_OR_MALFORMED"
+            sig_verified="FALSE"
+            sig_rc="NA"
+            sig_diag="apksigner_missing"
+
+            if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs --verbose "$apk_path" > "$out_dir/apksigner.txt" 2>&1
+              src=$?
+              sig_rc="$src"
+              sig_diag="$(tr '\\n' ' ' < "$out_dir/apksigner.txt" | tr '\\t ' ' ' | sed 's/  */ /g' | cut -c1-200)"
+              [ -n "$sig_diag" ] || sig_diag="empty_output"
+              if [ -s "$out_dir/apksigner.txt" ]; then
+                sig_evidence_recorded="TRUE"
+              fi
+
+              if [ "$src" -eq 0 ]; then
+                if [ "$btype" = "debug" ]; then
+                  sig_status="VERIFIED_DEBUG"
+                  sig_verified="TRUE"
+                else
+                  sig_status="UNEXPECTED_SIGNED_RELEASE"
+                  sig_verified="FALSE"
+                fi
+              else
+                sig_status="VERIFY_ERROR_OR_MALFORMED"
+                sig_verified="FALSE"
+              fi
+            fi
+
+            printf "%s\\tPRESENT\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" \\
+              "$var" "$apk_path" "$sha" "$meta_status" "$missing_fields" \\
+              "${pkg_a:-MISSING}" "${ver_code:-MISSING}" "${ver_name:-MISSING}" "${min_a:-MISSING}" "${tgt_a:-MISSING}" \\
+              "$manifest_status" "$uniq_count" "$ambig_count" "$manifest_path" "$lt" "$lo" "$lr" \\
+              "$sig_evidence_recorded" "$sig_status" "$sig_verified" "$sig_rc" "$sig_diag" \\
+              >> evidence/apks/eight-variant-matrix.tsv
+          done
+
+          # 4. Separate structural consistency and evidence completeness validation
+          val_rc=0
+          python3 - <<'PY' || report_gen_rc=1
+import csv, json, os, pathlib, re
+
+expected = [
+    "p1Api28Debug", "p1Api28Release",
+    "p1Api31Debug", "p1Api31Release",
+    "p1Api35FgsDebug", "p1Api35FgsRelease",
+    "p1Api36FgsDebug", "p1Api36FgsRelease",
+]
+expected_set = set(expected)
+sha_re = re.compile(r"^[0-9a-f]{64}$")
+valid_lint_outcomes = {"EXECUTED", "UP_TO_DATE", "SKIPPED", "FAILED", "NOT_FOUND", "UNCONFIRMED"}
+
+with open("evidence/apks/eight-variant-matrix.tsv", newline="", encoding="utf-8") as f:
+    matrix_rows = list(csv.DictReader(f, delimiter="\\t"))
+
+with open("evidence/manifests/manifest-inventory.tsv", newline="", encoding="utf-8") as f:
+    manifest_rows = list(csv.DictReader(f, delimiter="\\t"))
+
+def check_structure(rows, label):
+    names = [r["variant"] for r in rows]
+    counts = {}
+    for v in names:
+        counts[v] = counts.get(v, 0) + 1
+    missing = sorted(expected_set - set(counts))
+    unexpected = sorted(set(counts) - expected_set)
+    duplicates = sorted(v for v, c in counts.items() if c > 1)
+    ok = len(rows) == 8 and len(counts) == 8 and not missing and not unexpected and not duplicates
+    return {
+        "label": label,
+        "status": "PASS" if ok else "FAIL",
+        "expected_count": 8,
+        "actual_count": len(rows),
+        "unique_count": len(counts),
+        "missing_variants": missing,
+        "duplicate_variants": duplicates,
+        "unexpected_variants": unexpected,
+    }
+
+matrix_struct = check_structure(matrix_rows, "eight_variant_matrix")
+manifest_struct = check_structure(manifest_rows, "manifest_inventory")
+structural_status = "PASS" if (matrix_struct["status"] == "PASS" and manifest_struct["status"] == "PASS") else "FAIL"
+
+by_var = {}
+for r in matrix_rows:
+    by_var.setdefault(r["variant"], []).append(r)
+
+per_variant = {}
+completeness_ok = True
+
+for v in expected:
+    reasons = []
+    vrows = by_var.get(v, [])
+    if len(vrows) != 1:
+        reasons.append(f"matrix_row_count={len(vrows)}")
+    else:
+        r = vrows[0]
+        is_debug = v.endswith("Debug")
+        if r["apk_status"] != "PRESENT":
+            reasons.append(f"apk_status={r['apk_status']}")
+        if not sha_re.match(r["sha256"] or ""):
+            reasons.append("sha256_invalid_or_missing")
+        if r["meta_status"] != "COMPLETE":
+            reasons.append(f"meta_status={r['meta_status']}")
+        if (
+            r["manifest_status"] != "PRESENT"
+            or r["unique_manifest_count"] != "1"
+            or r["ambiguous_manifest_count"] != "0"
+        ):
+            reasons.append(
+                f"manifest={r['manifest_status']}(uniq={r['unique_manifest_count']},ambig={r['ambiguous_manifest_count']})"
+            )
+        if r["lint_outcome"] not in valid_lint_outcomes:
+            reasons.append(f"lint_outcome_invalid={r['lint_outcome']}")
+        if r["sig_evidence_recorded"] != "TRUE":
+            reasons.append("sig_evidence_not_recorded")
+        if is_debug:
+            if r["sig_verified"] != "TRUE" or r["sig_status"] != "VERIFIED_DEBUG":
+                reasons.append(f"debug_sig_not_verified({r['sig_status']})")
+        else:
+            # Release APKs fail completeness gate until unsigned-release SDK 36.0.0 policy is validated
+            reasons.append(f"release_sig_unverified({r['sig_status']})")
+
+    v_status = "PASS" if not reasons else "FAIL"
+    if v_status == "FAIL":
+        completeness_ok = False
+    per_variant[v] = {"status": v_status, "reasons": reasons}
+
+completeness_status = "PASS" if completeness_ok else "FAIL"
+validation_status = "PASS" if (structural_status == "PASS" and completeness_status == "PASS") else "FAIL"
+
+report = {
+    "structural_consistency": {
+        "status": structural_status,
+        "matrix": matrix_struct,
+        "manifest_inventory": manifest_struct,
+    },
+    "evidence_completeness": {
+        "status": completeness_status,
+        "per_variant": per_variant,
+    },
+    "overall_validation_status": validation_status,
+}
+pathlib.Path("evidence/apks/consistency-report.json").write_text(json.dumps(report, indent=2) + "\\n", encoding="utf-8")
+
+summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+if summary_path:
+    with open(summary_path, "a", encoding="utf-8") as sf:
+        sf.write("\\n### Priority 1 Scaffold Validation Summary\\n")
+        sf.write(f"- Structural consistency: **{structural_status}**\\n")
+        sf.write(f"- Evidence completeness: **{completeness_status}**\\n")
+        sf.write(f"- Validation gate: **{validation_status}**\\n")
+        for v in expected:
+            info = per_variant[v]
+            detail = ", ".join(info["reasons"]) if info["reasons"] else "all checks passed"
+            sf.write(f"  - `{v}`: **{info['status']}** ({detail})\\n")
+PY
+
+          if [ "$report_gen_rc" -eq 0 ] && [ -f evidence/apks/consistency-report.json ]; then
+            val_status="$(python3 -c 'import json; print(json.load(open("evidence/apks/consistency-report.json", encoding="utf-8"))["overall_validation_status"])' 2>/dev/null || echo "FAIL")"
+            [ "$val_status" = "PASS" ] || val_rc=1
+          else
+            val_rc=1
+          fi
+
+          {
+            echo "apk_fail_count=${apk_fail_count}"
+            echo "meta_fail_count=${meta_fail_count}"
+            echo "manifest_fail_count=${manifest_fail_count}"
+            echo "lint_fail_count=${lint_fail_count}"
+            echo "report_gen_rc=${report_gen_rc}"
+            echo "unmatched_manifest_count=${unmatched_manifest_count}"
+            echo "ambiguous_manifest_count=${ambiguous_manifest_count}"
+            echo "validation_rc=${val_rc}"
+          } > evidence/provenance/post-build-status.txt
+
+      - name: Upload APKs, reports, and evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -66,5 +590,106 @@ jobs:
             app/build/outputs/apk/**/*.apk
             app/build/reports/**
             app/build/test-results/**
+            evidence/**
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Surface build, lint, evidence, and validation outcomes
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          assemble_rc=1
+          if [ -f evidence/provenance/assemble-status.txt ]; then
+            assemble_rc="$(sed -n 's/^assemble_exit_code=//p' evidence/provenance/assemble-status.txt | head -n 1)"
+          fi
+
+          apk_fail=1
+          meta_fail=1
+          manifest_fail=1
+          lint_fail=1
+          report_rc=1
+          val_rc=1
+          unmatched_mf=0
+          ambig_mf=0
+          status_file_present="NO"
+
+          if [ -f evidence/provenance/post-build-status.txt ]; then
+            status_file_present="YES"
+            apk_fail="$(sed -n 's/^apk_fail_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            meta_fail="$(sed -n 's/^meta_fail_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            manifest_fail="$(sed -n 's/^manifest_fail_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            lint_fail="$(sed -n 's/^lint_fail_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            report_rc="$(sed -n 's/^report_gen_rc=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            val_rc="$(sed -n 's/^validation_rc=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            unmatched_mf="$(sed -n 's/^unmatched_manifest_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+            ambig_mf="$(sed -n 's/^ambiguous_manifest_count=//p' evidence/provenance/post-build-status.txt | head -n 1)"
+          fi
+
+          val_overall="UNAVAILABLE"
+          struct_status="UNAVAILABLE"
+          comp_status="UNAVAILABLE"
+          non_release_sig_failures="unavailable (consistency-report.json missing)"
+          release_sig_policy_note="CLOSED_UNTIL_SDK36_POLICY (all release variants emit release_sig_unverified(...))"
+
+          if [ -f evidence/apks/consistency-report.json ]; then
+            parsed_summary="$(python3 - <<'PY' 2>/dev/null || true
+import json
+with open("evidence/apks/consistency-report.json", encoding="utf-8") as f:
+    rep = json.load(f)
+
+struct_st = rep.get("structural_consistency", {}).get("status", "UNKNOWN")
+comp_st = rep.get("evidence_completeness", {}).get("status", "UNKNOWN")
+overall_st = rep.get("overall_validation_status", "UNKNOWN")
+per_var = rep.get("evidence_completeness", {}).get("per_variant", {})
+
+non_rel_sig = []
+for var in sorted(per_var):
+    reasons = per_var[var].get("reasons", [])
+    other = [
+        r for r in reasons
+        if not (var.endswith("Release") and r.startswith("release_sig_unverified("))
+    ]
+    if other:
+        non_rel_sig.append(f"{var}: {', '.join(other)}")
+
+other_text = "; ".join(non_rel_sig) if non_rel_sig else "none"
+print(f"{overall_st}\\t{struct_st}\\t{comp_st}\\t{other_text}")
+PY
+)"
+            if [ -n "$parsed_summary" ]; then
+              IFS=$'\\t' read -r val_overall struct_status comp_status non_release_sig_failures <<< "$parsed_summary"
+            fi
+          fi
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo ""
+              echo "### Failure Classification (Evidence-Discovery Mode)"
+              echo "- Post-build status written: `${status_file_present}`"
+              echo "- Build (`assemble`): `${assemble_rc}`"
+              echo "- Overall evidence-completeness validation: `${val_overall}` (structural=`${struct_status}`, completeness=`${comp_status}`, `validation_rc=${val_rc}`)"
+              echo "- Release-signature policy status: `${release_sig_policy_note}`"
+              echo "- Other per-variant validation failures (excluding release-sig gate): `${non_release_sig_failures}`"
+              echo "- APK collection failures: `${apk_fail}`"
+              echo "- Metadata extraction failures: `${meta_fail}`"
+              echo "- Manifest collection/ambiguity failures: `${manifest_fail}` (unmatched=`${unmatched_mf}`, ambiguous=`${ambig_mf}`)"
+              echo "- Lint failures/unconfirmed: `${lint_fail}`"
+              echo "- Report generation rc: `${report_rc}`"
+              echo "- Exit-precedence disclosure: Under the expected eight-variant matrix, the deliberately closed release-signature gate guarantees `validation_rc=1`. If the consistency report is unavailable or incomplete, inspect the recorded evidence and report-generation status to establish the actual cause. Consequently, exit code `2` (validation) takes precedence over subsequent lint (`3`) and evidence-collection (`4`) exit codes whenever `assemble_rc == 0`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "${assemble_rc:-1}" -ne 0 ]; then
+            exit "${assemble_rc:-1}"
+          fi
+          if [ "${val_rc:-1}" -ne 0 ]; then
+            exit 2
+          fi
+          if [ "${lint_fail:-1}" -ne 0 ]; then
+            exit 3
+          fi
+          if [ "${manifest_fail:-1}" -ne 0 ] || [ "${apk_fail:-1}" -ne 0 ] || [ "${meta_fail:-1}" -ne 0 ] || [ "${report_rc:-1}" -ne 0 ]; then
+            exit 4
+          fi
+          exit 0
