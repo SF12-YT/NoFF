@@ -314,33 +314,33 @@ jobs:
               unclassified_candidates=()
 
               # Select one representative stage; preserve every discovered candidate.
-              for cand_rel in "\${uniq_arr[@]}"; do
+              for cand_rel in "${uniq_arr[@]}"; do
                 case "$cand_rel" in
                   *"/merged_manifests/"*|*"/merged_manifest/"*|*"/packaged_manifests/"*) ;;
                   *) unclassified_candidates+=("$cand_rel") ;;
                 esac
               done
 
-              if [ "\${#unclassified_candidates[@]}" -gt 0 ]; then
+              if [ "${#unclassified_candidates[@]}" -gt 0 ]; then
                 manifest_status="UNCLASSIFIED_STAGE_MATCH"
                 manifest_fail_count=$((manifest_fail_count + 1))
-                printf "%s\n" "\${unclassified_candidates[@]}" > "evidence/manifests/\${var}-unclassified-stage-candidates.txt"
+                printf "%s\n" "${unclassified_candidates[@]}" > "evidence/manifests/${var}-unclassified-stage-candidates.txt"
               else
                 for stage_tok in "merged_manifests" "merged_manifest" "packaged_manifests"; do
                   stage_matches=()
-                  for cand_rel in "\${uniq_arr[@]}"; do
+                  for cand_rel in "${uniq_arr[@]}"; do
                     case "$cand_rel" in
-                      *"/\${stage_tok}/"*) stage_matches+=("$cand_rel") ;;
+                      *"/${stage_tok}/"*) stage_matches+=("$cand_rel") ;;
                     esac
                   done
-                  if [ "\${#stage_matches[@]}" -gt 1 ]; then
+                  if [ "${#stage_matches[@]}" -gt 1 ]; then
                     same_stage_dup="TRUE"
                     manifest_status="DUPLICATE_SAME_STAGE_MATCH"
                     manifest_fail_count=$((manifest_fail_count + 1))
-                    printf "%s\n" "\${stage_matches[@]}" > "evidence/manifests/\${var}-\${stage_tok}-duplicates.txt"
+                    printf "%s\n" "${stage_matches[@]}" > "evidence/manifests/${var}-${stage_tok}-duplicates.txt"
                     break
-                  elif [ "\${#stage_matches[@]}" -eq 1 ] && [ -z "$stage_selected" ]; then
-                    stage_selected="\${stage_matches[0]}"
+                  elif [ "${#stage_matches[@]}" -eq 1 ] && [ -z "$stage_selected" ]; then
+                    stage_selected="${stage_matches[0]}"
                     stage_source="$stage_tok"
                   fi
                 done
@@ -349,9 +349,9 @@ jobs:
                   if [ -n "$stage_selected" ]; then
                     manifest_status="PRESENT"
                     manifest_path="$stage_selected"
-                    src_mf="app/build/\${manifest_path}"
-                    mkdir -p "evidence/manifests/associated/\${var}"
-                    if [ -f "$src_mf" ] && cp -f "$src_mf" "evidence/manifests/associated/\${var}/AndroidManifest.xml" 2>/dev/null; then
+                    src_mf="app/build/${manifest_path}"
+                    mkdir -p "evidence/manifests/associated/${var}"
+                    if [ -f "$src_mf" ] && cp -f "$src_mf" "evidence/manifests/associated/${var}/AndroidManifest.xml" 2>/dev/null; then
                       pkg_m="$(grep -oE 'package="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/package="//;s/"$//' || true)"
                       min_m="$(grep -oE 'android:minSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
                       tgt_m="$(grep -oE 'android:targetSdkVersion="[^"]+"' "$src_mf" 2>/dev/null | head -n 1 | sed 's/.*="//;s/"$//' || true)"
